@@ -1,0 +1,6 @@
+import {
+  "Slaslin/moonquote" @lib,
+  "moonbitlang/core/env" @env,
+}
+
+pkgtype(kind: "executable")
