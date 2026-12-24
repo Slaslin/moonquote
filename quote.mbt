@@ -2,7 +2,7 @@
 /// moonquote —— 通用报价计算库
 ///
 /// 设计取舍：
-/// - 金额一律以「分」为单位的整数存储，解析拒绝超过两位小数，不做静默四舍五入；
+/// - 金额一律以「分」为单位的 Int64 宽整数存储（上限 MAX_CENTS=9e14 分），全程不转回 32 位，解析拒绝超过两位小数，不做静默四舍五入；
 /// - 舍入（四舍五入到分）只发生在乘法环节：数量×单价、损耗、折扣；
 /// - 数量用「百分之一单位」整数表示（2.5 -> 250），损耗率/折扣用基点
 ///   （5% -> 500，九折 -> 9000），全程整数运算，结果可复现、可审计；
@@ -12,7 +12,7 @@
 /// 金额，单位：分。负数表示退款/冲抵。
 #derive(Debug, Eq)
 pub(all) struct Money {
-  cents : Int
+  cents : Int64
 }
 
 ///|
@@ -48,8 +48,8 @@ pub(all) struct ItemResult {
   unit : String
   quantity_x100 : Int
   quantity_with_waste_x100 : Int
-  subtotal_cents : Int
-  cost_cents : Int
+  subtotal_cents : Int64
+  cost_cents : Int64
 }
 
 ///|
@@ -59,13 +59,13 @@ pub(all) struct ItemResult {
 #derive(Debug, Eq)
 pub(all) struct QuoteResult {
   items : Array[ItemResult]
-  subtotal_cents : Int
-  discounted_subtotal_cents : Int
-  shipping_cents : Int
-  installation_cents : Int
-  total_cents : Int
-  cost_total_cents : Int
-  profit_cents : Int
+  subtotal_cents : Int64
+  discounted_subtotal_cents : Int64
+  shipping_cents : Int64
+  installation_cents : Int64
+  total_cents : Int64
+  cost_total_cents : Int64
+  profit_cents : Int64
   /// 毛利率基点 = profit / discounted_subtotal；分母为 0 时为 0。
   margin_bp : Int
 }
@@ -77,21 +77,34 @@ fn is_digit(c : Char) -> Bool {
 
 ///|
 /// 四舍五入除法：round_div(n, d) = round(n / d)，d > 0，负数对称处理。
-pub fn round_div(n : Int, d : Int) -> Int {
+pub fn round_div(n : Int64, d : Int64) -> Int64 {
   mul_div(n, 1, d)
 }
 
 ///|
-/// 四舍五入乘除：round(a * b / d)，中间结果用 Int64 避免 32 位溢出。
-pub fn mul_div(a : Int, b : Int, d : Int) -> Int {
-  let n = a.to_int64() * b.to_int64()
-  let dd = d.to_int64()
-  let half = dd / 2
+/// 四舍五入乘除：round(a * b / d)，全程 Int64 宽整数结算，
+/// 小计等中间金额不转回 32 位。调用方须保证 a*b 不超出 Int64
+/// （calc_quote/parse_money 已做范围检查，见 MAX_CENTS）。
+pub fn mul_div(a : Int64, b : Int64, d : Int64) -> Int64 {
+  let n = a * b
+  let half = d / 2
   if n >= 0 {
-    ((n + half) / dd).to_int()
+    (n + half) / d
   } else {
-    (-((-n + half) / dd)).to_int()
+    -((-n + half) / d)
   }
+}
+
+///|
+/// 金额上限（分）：9e14 分 = 9e12 元。留足乘法余量：
+/// 与基点（<=10000）相乘 <=9e18 < Int64 上限，折扣/毛利率乘法安全；
+/// 单价/小计本身在此范围内，数量乘法在 calc_quote 中逐项校验。
+const MAX_CENTS : Int64 = 900000000000000
+
+///|
+/// 检查 a*b 是否超出 Int64（a、b 均非负时）。
+fn mul_overflows(a : Int64, b : Int64) -> Bool {
+  b != 0 && a > 9223372036854775807 / b
 }
 
 ///|
@@ -112,11 +125,14 @@ pub fn parse_money(s : String) -> Result[Money, String] {
   if i < chars.length() && (chars[i] == '¥' || chars[i] == '￥') {
     i = i + 1
   }
-  let mut yuan = 0
+  let mut yuan : Int64 = 0
   let mut int_digits = 0
   while i < chars.length() && (is_digit(chars[i]) || chars[i] == ',') {
     if chars[i] != ',' {
-      yuan = yuan * 10 + (chars[i].to_int() - '0'.to_int())
+      if yuan > MAX_CENTS / 1000 {
+        return Err("金额超出可表示范围（上限 ¥9,000,000,000,000.00）: " + s)
+      }
+      yuan = yuan * 10 + (chars[i].to_int() - '0'.to_int()).to_int64()
       int_digits = int_digits + 1
     }
     i = i + 1
@@ -124,7 +140,7 @@ pub fn parse_money(s : String) -> Result[Money, String] {
   if int_digits == 0 {
     return Err("金额缺少整数部分: " + s)
   }
-  let mut frac_cents = 0
+  let mut frac_cents : Int64 = 0
   if i < chars.length() && chars[i] == '.' {
     i = i + 1
     let mut frac_digits = 0
@@ -140,7 +156,7 @@ pub fn parse_money(s : String) -> Result[Money, String] {
     if frac_digits > 2 {
       return Err("金额超过两位小数，拒绝静默四舍五入: " + s)
     }
-    frac_cents = if frac_digits == 1 { frac * 10 } else { frac }
+    frac_cents = if frac_digits == 1 { (frac * 10).to_int64() } else { frac.to_int64() }
   }
   while i < chars.length() && (chars[i] == ' ' || chars[i] == '\t') {
     i = i + 1
@@ -149,6 +165,9 @@ pub fn parse_money(s : String) -> Result[Money, String] {
     return Err("金额包含非法字符: " + s)
   }
   let cents = yuan * 100 + frac_cents
+  if cents > MAX_CENTS {
+    return Err("金额超出可表示范围（上限 ¥9,000,000,000,000.00）: " + s)
+  }
   Ok({ cents: if negative { -cents } else { cents } })
 }
 
@@ -199,6 +218,9 @@ pub fn validate(q : Quote) -> String? {
   if q.discount_bp < 0 || q.discount_bp > 10000 {
     return Some("折扣基点越界（0..10000）: " + q.discount_bp.to_string())
   }
+  if q.shipping.cents > MAX_CENTS || q.installation.cents > MAX_CENTS {
+    return Some("运费/安装费超出可表示范围")
+  }
   if q.shipping.cents < 0 || q.installation.cents < 0 {
     return Some("运费/安装费不能为负数")
   }
@@ -208,6 +230,9 @@ pub fn validate(q : Quote) -> String? {
     }
     if item.quantity_x100 <= 0 {
       return Some("品项数量必须为正数: " + item.name)
+    }
+    if item.unit_price.cents > MAX_CENTS || item.cost_price.cents > MAX_CENTS {
+      return Some("品项单价/成本价超出可表示范围: " + item.name)
     }
     if item.unit_price.cents < 0 || item.cost_price.cents < 0 {
       return Some("品项单价/成本价不能为负数: " + item.name)
@@ -224,12 +249,19 @@ pub fn calc_quote(q : Quote) -> Result[QuoteResult, String] {
     Some(err) => Err(err)
     None => {
       let results : Array[ItemResult] = []
-      let mut subtotal = 0
-      let mut cost_total = 0
+      let mut subtotal : Int64 = 0
+      let mut cost_total : Int64 = 0
       for item in q.items {
-        let qty_waste = mul_div(item.quantity_x100, 10000 + q.waste_bp, 10000)
-        let line = mul_div(qty_waste, item.unit_price.cents, 100)
-        let cost = mul_div(qty_waste, item.cost_price.cents, 100)
+        let qty_waste = mul_div(item.quantity_x100.to_int64(), (10000 + q.waste_bp).to_int64(), 10000).to_int()
+        if mul_overflows(qty_waste.to_int64(), item.unit_price.cents) ||
+          mul_overflows(qty_waste.to_int64(), item.cost_price.cents) {
+          return Err("品项金额超出可表示范围: " + item.name)
+        }
+        let line = mul_div(qty_waste.to_int64(), item.unit_price.cents, 100)
+        let cost = mul_div(qty_waste.to_int64(), item.cost_price.cents, 100)
+        if line > MAX_CENTS - subtotal || cost > MAX_CENTS - cost_total {
+          return Err("整单金额超出可表示范围（上限 ¥9,000,000,000,000.00）")
+        }
         subtotal = subtotal + line
         cost_total = cost_total + cost
         results.push({
@@ -241,13 +273,13 @@ pub fn calc_quote(q : Quote) -> Result[QuoteResult, String] {
           cost_cents: cost,
         })
       }
-      let discounted = mul_div(subtotal, q.discount_bp, 10000)
+      let discounted = mul_div(subtotal, q.discount_bp.to_int64(), 10000)
       let total = discounted + q.shipping.cents + q.installation.cents
       let profit = discounted - cost_total
       let margin = if discounted == 0 {
         0
       } else {
-        mul_div(profit, 10000, discounted)
+        mul_div(profit, 10000, discounted).to_int()
       }
       Ok({
         items: results,
@@ -268,9 +300,9 @@ pub fn calc_quote(q : Quote) -> Result[QuoteResult, String] {
 /// 目标毛利率反推最低售价：给定成本（分）与目标毛利率基点，
 /// 返回满足 margin >= target 的最小售价（分）。target 须在 0..9999。
 pub fn min_price_for_margin(
-  cost_cents : Int,
+  cost_cents : Int64,
   target_margin_bp : Int,
-) -> Result[Int, String] {
+) -> Result[Int64, String] {
   if cost_cents < 0 {
     return Err("成本不能为负数")
   }
@@ -279,7 +311,10 @@ pub fn min_price_for_margin(
   }
   // price * (10000 - target) >= cost * 10000，向上取整
   let denom = 10000 - target_margin_bp
-  Ok(((cost_cents.to_int64() * 10000 + denom.to_int64() - 1) / denom.to_int64()).to_int())
+  if mul_overflows(cost_cents, 10000) {
+    return Err("成本超出可表示范围")
+  }
+  Ok((cost_cents * 10000 + denom.to_int64() - 1) / denom.to_int64())
 }
 
 ///|

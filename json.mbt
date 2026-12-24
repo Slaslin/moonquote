@@ -412,12 +412,20 @@ fn as_quantity_x100(v : JsonValue?, key : String) -> Result[Int, String] {
     None => Err("缺少字段: " + key)
     Some(Number(n)) =>
       match parse_money(n) {
-        Ok(m) => Ok(m.cents)
+        Ok(m) => if m.cents > 2147483647 || m.cents < -2147483648 {
+          Err("字段 " + key + " 数量超出范围")
+        } else {
+          Ok(m.cents.to_int())
+        }
         Err(e) => Err("字段 " + key + " 数量非法: " + e)
       }
     Some(Str(s)) =>
       match parse_money(s) {
-        Ok(m) => Ok(m.cents)
+        Ok(m) => if m.cents > 2147483647 || m.cents < -2147483648 {
+          Err("字段 " + key + " 数量超出范围")
+        } else {
+          Ok(m.cents.to_int())
+        }
         Err(e) => Err("字段 " + key + " 数量非法: " + e)
       }
     Some(_) => Err("字段 " + key + " 应为数量数字")

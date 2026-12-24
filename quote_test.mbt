@@ -153,3 +153,58 @@ test "JSON 校验错误有明确报错" {
   )
   assert_true(parse_json("{bad json") is Err(_))
 }
+
+///|
+test "回归：大额小计不溢出（300件×8万元五折）" {
+  // 初审驳回案例：小计 24 亿分超出 Int32，折扣前不得转回 32 位
+  let q : Quote = {
+    title: "大额",
+    items: [{
+      name: "设备",
+      unit: "件",
+      unit_price: { cents: 8000000 },
+      cost_price: { cents: 0 },
+      quantity_x100: 30000,
+    }],
+    waste_bp: 0,
+    discount_bp: 5000,
+    shipping: { cents: 0 },
+    installation: { cents: 0 },
+  }
+  match calc_quote(q) {
+    Ok(r) => {
+      assert_eq(r.items[0].subtotal_cents, 2400000000)
+      assert_eq(r.subtotal_cents, 2400000000)
+      assert_eq(r.discounted_subtotal_cents, 1200000000)
+      assert_eq(r.total_cents, 1200000000)
+    }
+    Err(e) => fail(e)
+  }
+  assert_eq(parse_money("80000.00"), Ok({ cents: 8000000 }))
+  assert_eq(format_money({ cents: 2400000000 }), "¥24,000,000.00")
+}
+
+///|
+test "超大金额边界与溢出检查" {
+  // 上限内可解析，超上限明确报错而非溢出回绕
+  assert_true(parse_money("9000000000000.00") is Ok(_))
+  assert_true(parse_money("9000000000000.01") is Err(_))
+  assert_true(parse_money("99999999999999999999") is Err(_))
+  assert_true(parse_money("-99999999999999999999") is Err(_))
+  // 数量×单价乘法溢出被拦截
+  let q : Quote = {
+    title: "溢出",
+    items: [{
+      name: "x",
+      unit: "件",
+      unit_price: { cents: 900000000000000 },
+      cost_price: { cents: 0 },
+      quantity_x100: 2000000000,
+    }],
+    waste_bp: 0,
+    discount_bp: 10000,
+    shipping: { cents: 0 },
+    installation: { cents: 0 },
+  }
+  assert_true(calc_quote(q) is Err(_))
+}
